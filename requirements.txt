@@ -24,6 +24,7 @@ pydantic_core==2.50.1
 Pygments==2.21.0
 pytest==9.1.1
 python-dotenv==1.2.4
+PyYAML==6.0.5
 requests==2.34.2
 ruff==0.17.1
 smmap==5.0.3

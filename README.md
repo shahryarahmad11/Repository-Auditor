@@ -26,6 +26,8 @@ Unlike a fixed checklist that runs the same inspections against every repository
 - [Configuration](#configuration)
 - [Usage](#usage)
 - [Audit Report Format](#audit-report-format)
+- [Rule Catalog](#rule-catalog)
+- [Benchmark](#benchmark)
 - [Running Tests](#running-tests)
 - [Continuous Integration](#continuous-integration)
 - [Security and Safety](#security-and-safety)
@@ -59,9 +61,28 @@ The project is implemented in Python with an explicit agent/tool-calling loop ra
 
 The language model chooses from the available inspection tools according to the repository information it receives. The agent processes tool calls, returns their results to the model, and supports additional investigation steps before report submission.
 
+### Deterministic Checks, Verified by the Agent
+
+The `run_checks` tool runs fast, read-only checks over GitHub Actions workflows,
+secrets, dependency manifests (Python and Node), Dockerfiles, repository hygiene and
+configuration. It returns *signals*: located, rule-tagged leads such as
+`SEC-004 .github/workflows/pr.yml:12 pull_request_target checks out the PR head`.
+Signals are not findings. The model must open the file and confirm each one, and
+every high-confidence signal must either be reported or explicitly dismissed with
+a reason, so easy-to-miss defects are never silently skipped. If `gitleaks` or
+`actionlint` are installed they are used too; otherwise they are reported as
+unavailable rather than guessed.
+
+### Stable Rule Catalog
+
+Every finding maps to a rule in [`rules.py`](rules.py) (for example `SEC-004` always
+means "pull_request_target runs untrusted code"). Each rule records the evidence it
+needs and which alternatives are acceptable, which keeps healthy repositories free
+of false positives and makes reports comparable across runs.
+
 ### Evidence-Based Findings
 
-Reported violations contain supporting evidence and a recommended remediation. The agent normalizes findings, validates relevant file and line references, and removes duplicate findings.
+Reported violations contain supporting evidence and a recommended remediation. The agent normalizes findings, validates relevant file and line references, and removes duplicate findings. Findings about files the agent never actually inspected are dropped as unsupported, and repeated hits of one repo-wide problem (for example twelve tracked `.pyc` files) are merged into a single finding.
 
 ### Repository Inspection
 
@@ -73,9 +94,9 @@ The inspection tools apply pattern-based redaction to recognized credential form
 
 Redaction is not guaranteed to detect every possible secret format.
 
-### Structured JSON Reports
+### Structured Reports: JSON, Markdown and SARIF
 
-Each completed audit produces a JSON report containing the repository URL and a list of normalized violations. Reports can be consumed by scripts, CI workflows, dashboards, or other automation.
+Each completed audit produces a JSON report containing the repository URL and a list of normalized violations. Reports can be consumed by scripts, CI workflows, dashboards, or other automation. Optional `--markdown` and `--sarif` outputs give a readable report and a SARIF 2.1.0 file that GitHub code scanning can display.
 
 ### Trace Support
 
@@ -137,6 +158,24 @@ Responsible for the agent workflow, model interaction, tool-call handling, viola
 
 Implements repository inspection tools, including file enumeration, bounded file reading, code searching, Git history inspection, static-analysis integration, and report-submission support.
 
+**`checks.py`**
+
+Deterministic, read-only DevOps checks behind the `run_checks` tool. Produces located,
+rule-tagged signals for the agent to verify.
+
+**`rules.py`**
+
+The rule catalog: stable IDs, categories, default severities, required evidence and
+acceptable alternatives. Rendered into the model's instructions.
+
+**`report_formats.py`**
+
+Markdown and SARIF renderings derived from the canonical JSON report.
+
+**`eval/`**
+
+Benchmark fixtures with injected defects, a precision/recall scorer and a runner.
+
 **`tests/`**
 
 Contains automated tests covering the agent and inspection tools.
@@ -147,7 +186,7 @@ Defines the GitHub Actions workflow for linting and automated testing.
 
 **`sample_report.json`**
 
-Provides an illustrative example of the JSON report format. It is not evidence of an actual audit of the example repository.
+Authentic output of a real audit of [httpie/cli](https://github.com/httpie/cli), produced with the exact command `python agent.py --repo https://github.com/httpie/cli --output sample_report.json`. The agent reported one genuine issue (a third-party action pinned to `@master`) and verified and dismissed nine lower-confidence check signals. `examples/sample_trace.json` is the tool-call trace of that same run and `examples/sample_report.md` its Markdown rendering.
 
 ## Available Tools
 
@@ -160,7 +199,8 @@ The agent exposes inspection capabilities through Python functions that it can s
 | `search_code(pattern)` | Searches repository files using a regular expression and returns matching locations. |
 | `git_log()` | Retrieves Git history information for repository investigation. |
 | `run_ruff()` | Runs Ruff static-analysis checks where supported. |
-| `submit_report(violations)` | Submits proposed findings for report validation and normalization. |
+| `run_checks()` | Runs deterministic DevOps checks and returns the detected stack, facts and rule-tagged signals to verify. |
+| `submit_report(violations, dismissed_signals)` | Submits confirmed findings, plus any high-confidence signals rejected after verification (with reasons). |
 
 Tool arguments and return values are handled by the Python agent. The available inspection results inform subsequent model decisions.
 
@@ -173,16 +213,27 @@ Repository-Auditor/
 ├── .github/
 │   └── workflows/
 │       └── ci.yml
+├── eval/
+│   ├── fixtures.py
+│   ├── run.py
+│   └── score.py
 ├── tests/
 │   ├── conftest.py
 │   ├── test_agent.py
+│   ├── test_checks.py
 │   └── test_tools.py
 ├── .env.example
 ├── .gitignore
 ├── agent.py
+├── checks.py
+├── report_formats.py
+├── rules.py
 ├── tools.py
 ├── pyproject.toml
 ├── requirements.txt
+├── examples/
+│   ├── sample_report.md
+│   └── sample_trace.json
 ├── sample_report.json
 ├── LICENSE
 └── README.md
@@ -291,7 +342,7 @@ python agent.py \
 
 ### Specify a Model
 
-If you want to override the configured model, use the supported `--model` argument:
+The default model is `gemini-3.5-flash-lite`: fast (a few seconds per turn), within free-tier quotas for repeated audits, and it scored as well as larger models on the benchmark. To use a different model, set `GEMINI_MODEL` in `.env` or pass `--model`:
 
 ```bash
 python agent.py \
@@ -315,14 +366,35 @@ python agent.py \
 
 The trace is useful for understanding which tools were called and diagnosing unexpected results.
 
+### Audit a Local Repository
+
+Audit a repository already on disk instead of cloning one. It is inspected
+read-only; nothing in it is modified or executed.
+
+```bash
+python agent.py --local path/to/repo --output report.json
+```
+
+### Markdown and SARIF Reports
+
+```bash
+python agent.py --repo https://github.com/owner/repo --output report.json \
+  --markdown report.md --sarif report.sarif
+```
+
+The JSON report stays the canonical output; the other formats are derived from it.
+
 ### Command-Line Arguments
 
 | Argument | Required | Description |
 |---|---|---|
-| `--repo` | Yes | Public GitHub repository URL to audit. |
+| `--repo` | One of `--repo` / `--local` | Public GitHub repository URL to audit. |
+| `--local` | One of `--repo` / `--local` | Path to a local git repository to audit read-only. |
 | `--output` | Yes | Destination path for the JSON audit report. |
 | `--model` | No | Overrides the configured language model. |
 | `--trace` | No | Destination path for the optional investigation trace. |
+| `--markdown` | No | Destination path for a Markdown report. |
+| `--sarif` | No | Destination path for a SARIF 2.1.0 report. |
 
 Run `python agent.py --help` to inspect the options exposed by your current version.
 
@@ -334,7 +406,7 @@ A violation contains the following fields:
 
 | Field | Description |
 |---|---|
-| `rule_id` | Identifier assigned to the finding. |
+| `rule_id` | Stable rule identifier from the [rule catalog](#rule-catalog); `<PREFIX>-099` for confirmed issues no catalog rule covers. |
 | `category` | Category of the reported issue. |
 | `severity` | Severity classification: `critical`, `high`, `medium`, or `low`. |
 | `file` | Relevant repository file, or `null` when no specific file applies. |
@@ -345,7 +417,7 @@ A violation contains the following fields:
 
 ### Example Report
 
-The following is an illustrative report showing the output structure for an audit with no findings:
+An audit with no findings still produces valid JSON:
 
 ```json
 {
@@ -354,29 +426,115 @@ The following is an illustrative report showing the output structure for an audi
 }
 ```
 
-A report containing findings uses the same top-level structure:
+Real output from auditing [httpie/cli](https://github.com/httpie/cli) (also in
+[`sample_report.json`](sample_report.json)):
 
 ```json
 {
-  "repository": "https://github.com/example/demo-project",
+  "repository": "https://github.com/httpie/cli",
   "violations": [
     {
-      "rule_id": "TST-001",
-      "category": "testing",
+      "rule_id": "CI-004",
+      "category": "ci",
       "severity": "medium",
-      "file": "pyproject.toml",
-      "line": null,
-      "description": "Automated test configuration could not be identified.",
-      "evidence": "The inspected repository files did not establish a configured automated test suite.",
-      "recommendation": "Review the project structure and configure an appropriate automated test suite if one is missing."
+      "file": ".github/workflows/release-pypi.yml",
+      "line": 28,
+      "description": "Third-party GitHub Action pinned to a mutable branch reference (master) instead of a specific version tag or commit SHA.",
+      "evidence": "uses: pypa/gh-action-pypi-publish@master at line 28 in .github/workflows/release-pypi.yml",
+      "recommendation": "Pin the action to a specific version tag (e.g., @v1.8.1) or full commit SHA."
     }
   ]
 }
 ```
 
-**Note:** This second example illustrates the schema only. Its finding is not a verified result from an actual repository audit. The category and severity values in real reports depend on the application's validation rules and the evidence returned during the audit.
-
 A finding should be reviewed in context before remediation. The absence of a file or configuration does not necessarily establish that a project has a defect; a repository may use an alternative mechanism or configuration location.
+
+## Rule Catalog
+
+Defined in [`rules.py`](rules.py), where each rule also lists the evidence it requires
+and what is **not** a violation. Severity shown is the default; the agent adjusts it
+only with a concrete reason.
+
+| Rule | Category | Default severity | Title |
+|---|---|---|---|
+| `HYG-001` | repository_hygiene | low | Missing README |
+| `HYG-002` | repository_hygiene | medium | Missing or inadequate .gitignore |
+| `HYG-003` | repository_hygiene | low | Generated or temporary files are tracked |
+| `HYG-004` | repository_hygiene | low | Build artifacts or large binaries tracked |
+| `DEP-001` | dependency_management | medium | Unpinned or unbounded dependencies |
+| `DEP-002` | dependency_management | medium | Missing lockfile |
+| `DEP-003` | dependency_management | medium | Inconsistent dependency specifications |
+| `QUA-001` | code_quality | low | No linting or formatting configured |
+| `QUA-002` | code_quality | high | Code does not parse or lint gate fails |
+| `QUA-003` | code_quality | low | Obvious maintainability problem |
+| `TST-001` | testing | high | No automated tests |
+| `TST-002` | testing | high | Tests are not executed in CI |
+| `TST-003` | testing | high | Tests are broken, disabled or skipped |
+| `CI-001` | ci | high | Ineffective CI quality gate |
+| `CI-002` | ci | high | Incorrect workflow triggers |
+| `CI-003` | ci | high | Validation step skipped or disabled |
+| `CI-004` | ci | medium | Third-party action pinned to a mutable branch |
+| `SEC-001` | security | critical | Hardcoded credential |
+| `SEC-002` | security | critical | Secret or credential file committed |
+| `SEC-003` | security | high | Overly broad workflow permissions |
+| `SEC-004` | security | critical | pull_request_target runs untrusted code |
+| `SEC-005` | security | high | Workflow script injection |
+| `SEC-006` | security | high | Remote code piped into a shell or unsafe eval |
+| `SEC-007` | security | high | Secrets exposed in logs |
+| `SEC-008` | security | medium | Insecure configuration default |
+| `CFG-001` | configuration | medium | Machine-specific absolute path |
+| `CFG-002` | configuration | low | Committed local or IDE settings |
+| `CFG-003` | configuration | medium | Poor environment separation |
+| `COL-001` | collaboration | high | Unsafe pull-request automation |
+| `COL-002` | collaboration | low | Missing review or contribution guidance |
+| `BLD-001` | build_release | medium | No build validation |
+| `BLD-002` | build_release | high | Risky release or deployment automation |
+| `BLD-003` | build_release | medium | Non-reproducible or unsafe container build |
+
+## Benchmark
+
+`eval/` contains fixture repositories modelled on hidden-repository grading:
+(A) obvious defects, (B) subtle CI/security/configuration defects and (C) healthy
+repositories that must produce no findings. Each fixture lists its expected
+`(rule_id, file)` findings. They are generated at run time, so their fake
+credentials never live in this repository.
+
+```bash
+# Offline, no API key: deterministic checks only
+python -m eval.run --mode checks --include-medium
+
+# Full agent (needs GEMINI_API_KEY); writes per-fixture reports and traces
+python -m eval.run --mode agent --out eval/results
+```
+
+Scoring follows the assignment: precision = matched / reported, recall =
+matched / expected; duplicates earn nothing and count against precision.
+
+### Results
+
+Full agent with the default model `gemini-3.5-flash-lite`, three complete runs over
+all six fixtures (32 expected findings per run):
+
+| Run | Matched | Reported | Precision | Recall |
+|---|---|---|---|---|
+| 1 | 30 | 31 | 0.97 | 0.94 |
+| 2 | 31 | 31 | 1.00 | 0.97 |
+| 3 | 32 | 32 | 1.00 | 1.00 |
+| **Total** | **93 / 96** | **94** | **0.99** | **0.97** |
+
+No findings were reported on either healthy repository in any run. Results vary
+slightly between runs because the model is not deterministic; the misses were a
+second Dockerfile issue merged into the first, a CI trigger defect, and one
+correct `.gitignore` finding reported without its file path.
+
+Treat the fixture scores with care. The fixtures and the checks were written by
+the same author, so a perfect checks-mode score is a regression guard, not proof
+of real-world accuracy. To measure precision on code the checks were never tuned
+on, they were also run over eight well-maintained public repositories (flask,
+requests, fastapi, express, gin, pydantic, axios, httpie). After fixing the false
+positives this exposed, those repositories produce one high-confidence signal in
+total (`pypa/gh-action-pypi-publish@master` in httpie, a genuine mutable action
+ref). Medium-confidence signals there are left for the agent to verify or dismiss.
 
 ## Running Tests
 
@@ -391,13 +549,13 @@ python -m pytest -q
 Compile the main Python modules:
 
 ```bash
-python -m py_compile agent.py tools.py
+python -m py_compile agent.py tools.py checks.py rules.py report_formats.py
 ```
 
 Run Ruff:
 
 ```bash
-python -m ruff check agent.py tools.py tests
+python -m ruff check .
 ```
 
 Check for whitespace errors in Git changes:
@@ -406,7 +564,7 @@ Check for whitespace errors in Git changes:
 git diff --check
 ```
 
-The test suite covers important functionality such as repository URL validation, violation normalization, report serialization, secret redaction, file reading, path traversal protection, code searching, and agent tool-call behavior.
+The test suite includes a checks-mode benchmark regression test and regression cases for false positives found on real repositories. It also covers repository URL validation, violation normalization, report serialization, secret redaction, file reading, path traversal protection, code searching, and agent tool-call behavior.
 
 ## Continuous Integration
 
@@ -464,6 +622,8 @@ Findings should be supported by observed evidence. Review reported issues before
 - The quality of findings depends on the model, repository contents, available tools, and evidence discovered during inspection.
 - The agent may produce false positives or miss genuine issues.
 - Pattern-based secret detection is not exhaustive.
+- Deterministic checks cover GitHub Actions, Python, Node and Docker most deeply; other CI systems and ecosystems rely on the agent's own investigation.
+- Benchmark fixtures are self-authored; see [Benchmark](#benchmark).
 - Missing optional files or configurations do not automatically establish a violation.
 - API rate limits, temporary service outages, network failures, and model availability can interrupt an audit.
 - Static inspection cannot establish every aspect of runtime behavior, deployment security, or infrastructure configuration.

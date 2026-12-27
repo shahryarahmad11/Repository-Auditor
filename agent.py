@@ -19,11 +19,13 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
 
+import report_formats
+from rules import CATEGORIES, RULES, SEVERITIES, catalog_for_prompt, other_rule_id
 from tools import RepositoryTools, redact
 
 load_dotenv()
 
-DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 MAX_TURNS = 20
 MAX_SECONDS = 420
 API_TIMEOUT_MS = 90_000
@@ -31,25 +33,26 @@ MAX_TOOL_CHARS = 12000
 CLONE_DEPTH = 50
 MAX_TEXT_CHARS = 500
 
-CATEGORIES = {
-    "repository_hygiene": "HYG",
-    "dependency_management": "DEP",
-    "code_quality": "QUA",
-    "testing": "TST",
-    "ci": "CI",
-    "security": "SEC",
-    "configuration": "CFG",
-    "collaboration": "COL",
-    "build_release": "BLD",
-}
-SEVERITIES = ["critical", "high", "medium", "low"]
 GITHUB_URL = re.compile(r"^https://github\.com/[\w.\-]+/[\w.\-]+$")
+ALL_RULE_IDS = sorted(RULES) + sorted(other_rule_id(c) for c in CATEGORIES)
+
+# Rules whose evidence is the presence (or absence) of a file: seeing it in
+# list_files or a check signal is enough grounding; no read_file needed.
+PRESENCE_RULES = {"HYG-001", "HYG-002", "HYG-003", "HYG-004", "SEC-002", "CFG-002", "DEP-002",
+                  "TST-001", "QUA-001", "COL-002"}
 
 SYSTEM_PROMPT = """
 You are an expert DevOps repository auditor. You investigate a cloned public GitHub
 repository with tools, then report DevOps violations by calling submit_report once.
 
 HOW TO WORK
+
+- Early on, call run_checks. It runs deterministic checks and returns located
+  signals tagged with rule IDs. Signals are leads, not findings: open the file and
+  confirm each one before reporting it. Signals marked confidence "high" must be
+  either reported or listed in dismissed_signals with the reason you rejected them.
+  run_checks cannot see everything (logic errors, inconsistent docs, subtle CI
+  misconfiguration); keep investigating beyond its signals.
 
 MINIMUM EVIDENCE BEFORE SUBMITTING
 - Do not submit a report until the repository structure has been inspected,
@@ -82,15 +85,28 @@ MINIMUM EVIDENCE BEFORE SUBMITTING
   /Users/, Windows drive paths), pull_request_target, write-all permissions,
   continue-on-error, "|| true", disabled or skipped CI steps, curl piped to a shell,
   eval or exec, unpinned third-party actions, latest image tags, debug flags.
-- Use git_log for history clues. run_ruff reports lint status for Python code.
+- Use git_log for history clues (e.g. a commit that added then "removed" a secret
+  still leaves it in history). run_ruff reports lint status for Python code.
 
-CATEGORIES (use these exact values)
-repository_hygiene, dependency_management, code_quality, testing, ci, security,
-configuration, collaboration, build_release.
+RULE CATALOG (set rule_id to one of these; the category must match the rule)
+{catalog}
+If a confirmed issue fits no rule, use <PREFIX>-099 for its category
+(e.g. SEC-099) and explain it precisely.
 
 EVIDENCE RULES (precision matters as much as recall)
 - Report only violations you confirmed by reading a file or a search result. Use the
   real file path and the line number shown by read_file (the number before the colon).
+- Report one finding per distinct defect. Two different problems are two findings
+  even when they share a rule ID: for example `continue-on-error: true` on a lint
+  step and `pytest || true` on a test step are two CI-001 findings, and an unpinned
+  `:latest` base image and a missing USER are two BLD-003 findings, each with its
+  own line. Merge only the SAME problem repeated across files (many tracked .pyc
+  files, several actions on mutable branches): report it once and list the other
+  locations in the evidence.
+- Pick the rule for the root cause. If a file should not be tracked at all (a
+  committed .env, IDE settings, build output), use that file-level rule (SEC-002,
+  CFG-002, HYG-004); its contents, such as a machine path inside IDE settings, are
+  evidence for that finding, not a separate CFG-001 or SEC-001 finding.
 - Do not treat a missing optional file or tool as a defect when an equivalent exists
   (pyproject.toml instead of requirements.txt, another linter, pre-commit, a
   Makefile test target, a Dockerfile as build validation, and similar).
@@ -105,8 +121,9 @@ EVIDENCE RULES (precision matters as much as recall)
 - Severity: critical = exposed credentials or remote code execution risk; high =
   unsafe workflow permissions or triggers, failing or ineffective quality gates;
   medium = real maintainability, config or dependency problems; low = minor hygiene.
+  Start from the rule's default severity and adjust only with a concrete reason.
 - Before submitting, re-check each finding against what you actually saw.
-"""
+""".replace("{catalog}", catalog_for_prompt())
 
 
 def log(message):
@@ -127,6 +144,7 @@ def _prop(kind, description, **kwargs):
 _VIOLATION_SCHEMA = types.Schema(
     type=T.OBJECT,
     properties={
+        "rule_id": _prop(T.STRING, "Rule ID from the catalog.", enum=ALL_RULE_IDS),
         "category": _prop(T.STRING, "Violation category.", enum=list(CATEGORIES)),
         "severity": _prop(T.STRING, "Severity.", enum=SEVERITIES),
         "file": _prop(T.STRING, "Relative file path; omit if not applicable.", nullable=True),
@@ -135,7 +153,17 @@ _VIOLATION_SCHEMA = types.Schema(
         "evidence": _prop(T.STRING, "Concrete evidence seen (never a secret value)."),
         "recommendation": _prop(T.STRING, "Actionable remediation."),
     },
-    required=["category", "severity", "description", "evidence", "recommendation"],
+    required=["rule_id", "category", "severity", "description", "evidence", "recommendation"],
+)
+
+_DISMISSED_SCHEMA = types.Schema(
+    type=T.OBJECT,
+    properties={
+        "rule_id": _prop(T.STRING, "Rule ID of the rejected signal."),
+        "file": _prop(T.STRING, "File of the rejected signal, if any.", nullable=True),
+        "reason": _prop(T.STRING, "Why the signal is not a real violation."),
+    },
+    required=["rule_id", "reason"],
 )
 
 TOOL_DECLARATIONS = [
@@ -185,6 +213,14 @@ TOOL_DECLARATIONS = [
         description="Run the ruff linter (static; does not execute repository code).",
     ),
     types.FunctionDeclaration(
+        name="run_checks",
+        description=(
+            "Run deterministic DevOps checks (workflows, secrets, dependencies, Docker, "
+            "hygiene, config). Returns the detected stack, facts and rule-tagged signals "
+            "with file/line for you to verify."
+        ),
+    ),
+    types.FunctionDeclaration(
         name="submit_report",
         description="Submit the final confirmed violations. Call exactly once, when done.",
         parameters=types.Schema(
@@ -194,7 +230,12 @@ TOOL_DECLARATIONS = [
                     type=T.ARRAY,
                     description="Confirmed violations; empty list if the repository is healthy.",
                     items=_VIOLATION_SCHEMA,
-                )
+                ),
+                "dismissed_signals": types.Schema(
+                    type=T.ARRAY,
+                    description="High-confidence run_checks signals you verified and rejected.",
+                    items=_DISMISSED_SCHEMA,
+                ),
             },
             required=["violations"],
         ),
@@ -263,6 +304,8 @@ def execute_tool(tools, name, args):
             result = tools.git_log(int(args.get("max_commits") or 20))
         elif name == "run_ruff":
             result = tools.run_ruff()
+        elif name == "run_checks":
+            result = tools.run_checks()
         else:
             result = f"Error: unknown tool '{name}'."
     except Exception as exc:
@@ -324,15 +367,69 @@ def _user_text(text):
     return types.Content(role="user", parts=[types.Part.from_text(text=text)])
 
 
-def _find_submit(content):
+def _submit_args(content):
     if not content or not content.parts:
         return None
     for part in content.parts:
         call = part.function_call
         if call and call.name == "submit_report":
-            violations = (call.args or {}).get("violations")
-            return violations if isinstance(violations, list) else []
+            return dict(call.args or {})
     return None
+
+
+def _find_submit(content):
+    args = _submit_args(content)
+    if args is None:
+        return None
+    violations = args.get("violations")
+    return violations if isinstance(violations, list) else []
+
+
+def new_session():
+    """What the agent actually observed; used to ground findings in evidence."""
+    return {"listed": set(), "read": set(), "hits": set(), "signals": [], "dismissed": []}
+
+
+def _observe(session, tool_name, args, output):
+    if tool_name == "list_files":
+        # Output may be truncated JSON, so pull the quoted paths out directly.
+        session["listed"].update(re.findall(r'"((?:[^"\\]|\\.)*)"', str(output)))
+    elif tool_name == "read_file" and not str(output).startswith(("Error", "Tool error")):
+        session["read"].add(str(args.get("path", "")).replace("\\", "/").removeprefix("./"))
+    elif tool_name == "search_code":
+        session["hits"].update(re.findall(r'"file": "([^"]+)"', str(output)))
+    elif tool_name == "run_checks":
+        try:
+            data = json.loads(output)
+        except ValueError:
+            return
+        for signal in data.get("signals", []):
+            session["signals"].append(signal)
+            if signal.get("file"):
+                session["hits"].add(signal["file"])
+
+
+def _unaddressed_signals(session, violations, dismissed):
+    """High-confidence check signals the model neither reported nor dismissed."""
+    reported = {(str(v.get("rule_id")), v.get("file")) for v in violations if isinstance(v, dict)}
+    reported_rules = {rule for rule, _ in reported}
+    rejected = {(str(d.get("rule_id")), d.get("file")) for d in dismissed if isinstance(d, dict)}
+    rejected_rules = {rule for rule, file in rejected if not file}
+    open_signals = []
+    for s in session["signals"]:
+        if s.get("confidence") != "high":
+            continue
+        key = (s["rule_id"], s.get("file"))
+        if key in reported or key in rejected or s["rule_id"] in rejected_rules:
+            continue
+        if RULES.get(s["rule_id"]) and RULES[s["rule_id"]].aggregate and (
+            s["rule_id"] in reported_rules
+        ):
+            continue
+        if s.get("file") is None and s["rule_id"] in reported_rules:
+            continue
+        open_signals.append(s)
+    return open_signals
 
 
 def _thinking_config():
@@ -393,6 +490,10 @@ def _record_evidence(coverage, tool_name, args, output):
     if tool_name == "run_ruff":
         if "unavailable" not in result and "timed out" not in result:
             coverage["testing"] = True
+
+    if tool_name == "run_checks" and '"signals"' in result:
+        coverage["security"] = True
+        coverage["project_setup"] = True
 
     if tool_name == "search_code":
         security_terms = (
@@ -465,8 +566,10 @@ def _coverage_gaps(coverage):
     return gaps
 
 
-def investigate(client, model, tools, repo_url, trace):
+def investigate(client, model, tools, repo_url, trace, session=None):
     """The agent loop. Returns the raw violations list submitted by the model."""
+    session = session if session is not None else new_session()
+    signals_nudged = False
     config = _make_config()
     contents = [
         _user_text(
@@ -543,9 +646,42 @@ def investigate(client, model, tools, repo_url, trace):
 
                 continue
 
+            dismissed = _submit_args(candidate.content).get("dismissed_signals") or []
+            open_signals = _unaddressed_signals(session, submitted, dismissed)
+            if open_signals and not signals_nudged:
+                signals_nudged = True
+                listing = "; ".join(
+                    f"{s['rule_id']} {s.get('file') or '(repo)'}:{s.get('line') or '-'} "
+                    f"{s['message']}"
+                    for s in open_signals[:15]
+                )
+                log(f"[warn] {len(open_signals)} high-confidence signal(s) not addressed.")
+                contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_function_response(
+                                name="submit_report",
+                                response={
+                                    "result": (
+                                        "Report not accepted yet. These high-confidence "
+                                        f"run_checks signals were neither reported nor dismissed: "
+                                        f"{listing}. Verify each (read the file), then call "
+                                        "submit_report again with confirmed ones in violations "
+                                        "and rejected ones in dismissed_signals with a reason."
+                                    )
+                                },
+                            )
+                        ],
+                    )
+                )
+                continue
+
+            session["dismissed"] = [d for d in dismissed if isinstance(d, dict)]
             log(
                 f"[turn {turn} | {elapsed:.0f}s] submit_report "
-                f"({len(submitted)} submitted; evidence coverage passed)"
+                f"({len(submitted)} submitted, {len(session['dismissed'])} signal(s) dismissed; "
+                "evidence coverage passed)"
             )
             return submitted
 
@@ -564,6 +700,7 @@ def investigate(client, model, tools, repo_url, trace):
             args = dict(call.args or {})
             output = execute_tool(tools, call.name, args)
             _record_evidence(coverage, call.name, args, output)
+            _observe(session, call.name, args, output)
             safe_args = json.loads(redact(json.dumps(args)))
             shown = json.dumps(safe_args)[:100]
             log(f"[turn {turn} | {elapsed:.0f}s] {call.name}({shown}) -> {len(output)} chars")
@@ -609,21 +746,52 @@ def _count_lines(tools, rel_path):
         return 0
 
 
-def normalize_violations(raw, tools):
-    """Validate, clean and de-duplicate findings; assign rule IDs."""
+def _resolve_rule(item):
+    """Return (rule_id, category) using the catalog; None if unusable."""
+    rule_id = str(item.get("rule_id") or "").strip().upper()
+    category = str(item.get("category", "")).strip().lower()
+    if rule_id in RULES:
+        return rule_id, RULES[rule_id].category
+    if category in CATEGORIES:
+        return other_rule_id(category), category
+    return None
+
+
+def _is_grounded(rule_id, file_path, session):
+    """A file-specific finding must concern a file the agent actually looked at."""
+    if session is None or file_path is None:
+        return True
+    if file_path in session["read"] or file_path in session["hits"]:
+        return True
+    return rule_id in PRESENCE_RULES and file_path in session["listed"]
+
+
+def normalize_violations(raw, tools, session=None):
+    """Validate, ground, clean, merge and de-duplicate findings.
+
+    rule_id comes from the rule catalog, so the same problem always gets the same
+    ID. When a session is given, findings about files the agent never inspected
+    are dropped as unsupported, and repeated hits of repo-wide rules are merged.
+    """
     tracked = set(tools.list_files())
-    results, seen, counters = [], set(), {}
+    results, seen, by_rule = [], set(), {}
 
     for item in raw:
         if not isinstance(item, dict):
             continue
-        category = str(item.get("category", "")).strip().lower()
+        resolved = _resolve_rule(item)
         severity = str(item.get("severity", "")).strip().lower()
         description = _clean_text(item.get("description"))
         evidence = _clean_text(item.get("evidence"))
         recommendation = _clean_text(item.get("recommendation"))
-        if category not in CATEGORIES or severity not in SEVERITIES:
+        if resolved is None:
             continue
+        rule_id, category = resolved
+        if severity not in SEVERITIES:
+            rule = RULES.get(rule_id)
+            if rule is None:
+                continue
+            severity = rule.severity
         if not (description and evidence and recommendation):
             continue
 
@@ -642,24 +810,41 @@ def normalize_violations(raw, tools):
         if line is not None and line > _count_lines(tools, file_path):
             line = None
 
-        key = (category, file_path, line, re.sub(r"\W+", " ", description.lower()).strip())
-        if key in seen:
+        if not _is_grounded(rule_id, file_path, session):
+            log(f"[warn] Dropped unsupported {rule_id} finding on uninspected file {file_path}")
             continue
-        seen.add(key)
 
-        counters[category] = counters.get(category, 0) + 1
-        results.append(
-            {
-                "rule_id": f"{CATEGORIES[category]}-{counters[category]:03d}",
-                "category": category,
-                "severity": severity,
-                "file": file_path,
-                "line": line,
-                "description": description,
-                "evidence": evidence,
-                "recommendation": recommendation,
-            }
-        )
+        rule = RULES.get(rule_id)
+        if rule is not None and rule.aggregate and rule_id in by_rule:
+            merged = by_rule[rule_id]
+            if file_path and file_path != merged["file"] and file_path not in merged["evidence"]:
+                extra = f" Also: {file_path}" + (f":{line}" if line else "")
+                merged["evidence"] = (merged["evidence"] + extra)[:MAX_TEXT_CHARS]
+            if SEVERITIES.index(severity) < SEVERITIES.index(merged["severity"]):
+                merged["severity"] = severity
+            continue
+
+        # Same catalog rule at the same location is one issue; "-099" catch-all
+        # findings are only merged when their descriptions match.
+        text_key = (rule_id, file_path, re.sub(r"\W+", " ", description.lower()).strip())
+        loc_key = (rule_id, file_path, line) if rule is not None else text_key
+        if text_key in seen or loc_key in seen:
+            continue
+        seen.update({text_key, loc_key})
+
+        finding = {
+            "rule_id": rule_id,
+            "category": category,
+            "severity": severity,
+            "file": file_path,
+            "line": line,
+            "description": description,
+            "evidence": evidence,
+            "recommendation": recommendation,
+        }
+        results.append(finding)
+        by_rule.setdefault(rule_id, finding)
+    results.sort(key=lambda f: (SEVERITIES.index(f["severity"]), f["rule_id"]))
     return results
 
 
@@ -668,20 +853,39 @@ def normalize_violations(raw, tools):
 # ---------------------------------------------------------------------------
 
 
-def run_agent_audit(repo_url, model=DEFAULT_MODEL, trace=None):
+def _make_client():
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise ValueError("GEMINI_API_KEY is not set. Copy .env.example to .env and add your key.")
-    trace = trace if trace is not None else []
-    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=API_TIMEOUT_MS))
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=API_TIMEOUT_MS))
 
+
+def audit_directory(repo_dir, label, model=DEFAULT_MODEL, trace=None, client=None):
+    """Audit an already-present repository directory (read-only)."""
+    trace = trace if trace is not None else []
+    client = client or _make_client()
+    tools = RepositoryTools(repo_dir)
+    session = new_session()
+    raw = investigate(client, model, tools, label, trace, session)
+    return normalize_violations(raw, tools, session)
+
+
+def run_agent_audit(repo_url, model=DEFAULT_MODEL, trace=None):
+    client = _make_client()
     with tempfile.TemporaryDirectory() as tmp_dir:
         repo_dir = os.path.join(tmp_dir, "repo")
         log(f"[info] Cloning {repo_url}")
         clone_repo(repo_url, repo_dir)
-        tools = RepositoryTools(repo_dir)
-        raw = investigate(client, model, tools, repo_url, trace)
-        return normalize_violations(raw, tools)
+        return audit_directory(repo_dir, repo_url, model, trace, client)
+
+
+def validate_local_path(path):
+    target = Path(path).expanduser().resolve()
+    if not target.is_dir():
+        raise ValueError(f"Local path is not a directory: {path}")
+    if not (target / ".git").exists():
+        raise ValueError(f"Local path is not a git repository: {path}")
+    return target
 
 
 def write_json(path, data):
@@ -694,19 +898,33 @@ def write_json(path, data):
 
 def main():
     parser = argparse.ArgumentParser(description="DevOps Repository Auditing Agent")
-    parser.add_argument("--repo", required=True, help="Public GitHub repository URL")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--repo", help="Public GitHub repository URL")
+    source.add_argument("--local", help="Path to a local git repository (inspected read-only)")
     parser.add_argument("--output", required=True, help="Output JSON report path")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="Gemini model name")
     parser.add_argument("--trace", help="Optional path to save the tool-call trace as JSON")
+    parser.add_argument("--markdown", help="Optional path for a human-readable Markdown report")
+    parser.add_argument("--sarif", help="Optional path for a SARIF 2.1.0 report (code scanning)")
     args = parser.parse_args()
 
     trace = []
     try:
-        repo_url = validate_repo_url(args.repo)
-        violations = run_agent_audit(repo_url, args.model, trace)
-        write_json(args.output, {"repository": repo_url, "violations": violations})
+        if args.local:
+            repo_dir = validate_local_path(args.local)
+            repo_url = RepositoryTools(str(repo_dir)).remote_url() or str(repo_dir)
+            violations = audit_directory(str(repo_dir), repo_url, args.model, trace)
+        else:
+            repo_url = validate_repo_url(args.repo)
+            violations = run_agent_audit(repo_url, args.model, trace)
+        report = {"repository": repo_url, "violations": violations}
+        write_json(args.output, report)
         if args.trace:
             write_json(args.trace, trace)
+        if args.markdown:
+            report_formats.write_text(args.markdown, report_formats.to_markdown(report))
+        if args.sarif:
+            write_json(args.sarif, report_formats.to_sarif(report))
         print(f"Audit completed: {len(violations)} violation(s). Report written to {args.output}")
     except KeyboardInterrupt:
         print("Audit interrupted.", file=sys.stderr)

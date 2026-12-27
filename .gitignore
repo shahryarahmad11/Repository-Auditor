@@ -23,6 +23,10 @@ htmlcov/
 # Generated audit reports and traces
 report.json
 trace.json
+report.md
+report.sarif
+*.sarif
+eval/results/
 
 # Temporary files
 *.tmp
@@ -31,3 +35,8 @@ trace.json
 build/
 dist/
 *.egg-info/
+
+# Benchmark output, logs, Windows download metadata
+eval/results*/
+*.log
+*:Zone.Identifier
