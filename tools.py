@@ -22,10 +22,17 @@ SECRET_PATTERNS = [
     re.compile(r"AIza[0-9A-Za-z_\-]{35}"),
     re.compile(r"sk-[A-Za-z0-9_\-]{20,}"),
     re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}"),
-    re.compile(
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
-    ),
+    re.compile(r"(?:sk|rk)_live_[0-9A-Za-z]{16,}"),
+    re.compile(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]{20,}"),
+    re.compile(r"glpat-[A-Za-z0-9_\-]{20,}"),
+    re.compile(r"npm_[A-Za-z0-9]{36}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)?"),
 ]
+# Exported for the deterministic checks: any match is a credential, whatever its name.
+ALWAYS_SECRET_PATTERNS = SECRET_PATTERNS
+
+# Passwords embedded in connection URLs (scheme://user:password@host).
+URL_PASSWORD = re.compile(r"(\b[a-z][a-z0-9+.-]*://[^/\s:@'\"]+:)([^/\s@'\"]{3,})(@)", re.I)
 
 # key = "value" style assignments for secret-looking names.
 ASSIGNMENT_PATTERN = re.compile(
@@ -57,6 +64,7 @@ def redact(text: str) -> str:
     """Remove secret values from text so they never reach the LLM or the report."""
     for pattern in SECRET_PATTERNS:
         text = pattern.sub("[REDACTED]", text)
+    text = URL_PASSWORD.sub(r"\1[REDACTED]\3", text)
     return ASSIGNMENT_PATTERN.sub(_redact_assignment, text)
 
 
@@ -207,6 +215,40 @@ class RepositoryTools:
             return redact(res.stdout) or "(no commits found)"
         except Exception as e:
             return f"Error running git log: {e}"
+
+    def remote_url(self) -> str | None:
+        """The origin URL without credentials, if the repository has one."""
+        try:
+            res = self._git("remote", "get-url", "origin")
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        url = res.stdout.strip()
+        if res.returncode != 0 or not url:
+            return None
+        url = re.sub(r"//[^/@]+@", "//", url).removesuffix(".git")
+        return url
+
+    def default_branch(self) -> str:
+        """Name of the checked-out branch (the clone's default branch)."""
+        attempts = (
+            ("symbolic-ref", "--short", "HEAD"),  # works before the first commit too
+            ("rev-parse", "--abbrev-ref", "origin/HEAD"),  # detached checkouts
+        )
+        for args in attempts:
+            try:
+                res = self._git(*args)
+            except (subprocess.TimeoutExpired, OSError):
+                continue
+            name = res.stdout.strip().removeprefix("origin/")
+            if res.returncode == 0 and name and name != "HEAD":
+                return name
+        return "main"
+
+    def run_checks(self) -> dict[str, Any]:
+        """Deterministic DevOps checks; returns located signals for the agent to verify."""
+        from checks import run_all  # local import: checks imports this module
+
+        return run_all(self)
 
     def run_ruff(self) -> str:
         """Static lint check. Does not execute repository code or write a cache."""

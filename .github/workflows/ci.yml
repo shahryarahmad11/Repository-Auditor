@@ -28,3 +28,5 @@ jobs:
         run: ruff check --no-cache --output-format concise .
       - name: Run tests
         run: pytest -q
+      - name: Benchmark deterministic checks
+        run: python -m eval.run --mode checks --include-medium

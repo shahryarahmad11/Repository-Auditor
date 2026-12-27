@@ -1,4 +1,15 @@
 {
-  "repository": "https://github.com/example/demo-project",
-  "violations": []
+  "repository": "https://github.com/httpie/cli",
+  "violations": [
+    {
+      "rule_id": "CI-004",
+      "category": "ci",
+      "severity": "medium",
+      "file": ".github/workflows/release-pypi.yml",
+      "line": 28,
+      "description": "Third-party GitHub Action pinned to a mutable branch reference (master) instead of a specific version tag or commit SHA.",
+      "evidence": "uses: pypa/gh-action-pypi-publish@master at line 28 in .github/workflows/release-pypi.yml",
+      "recommendation": "Pin the action to a specific version tag (e.g., @v1.8.1) or full commit SHA."
+    }
+  ]
 }
